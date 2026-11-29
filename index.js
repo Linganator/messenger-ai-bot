@@ -1,284 +1,377 @@
+// messenger-ai-bot: AI sales assistant for a Facebook Page's Messenger inbox.
+// This file handles Messenger: receiving messages, replying fast, saving leads,
+// and staying up when an outside service fails. Business details: business.js.
+// AI prompt and model: ai.js.
+
 const express = require("express");
-const app = express();
+const crypto = require("crypto");
+const business = require("./business");
+const { getAiTurn } = require("./ai");
 
-app.use(express.json());
-
-const VERIFY_TOKEN = "12345";
-const userSessions = {};
-
-app.get("/", (req, res) => {
-res.send("Server is running v2");
-});
-
-app.get("/webhook", (req, res) => {
-const mode = req.query["hub.mode"];
-const token = req.query["hub.verify_token"];
-const challenge = req.query["hub.challenge"];
-
-if (mode === "subscribe" && token === VERIFY_TOKEN) {
-return res.status(200).send(challenge);
+// ---------- Settings (environment variables; see .env.example) ----------
+const env = process.env;
+const REQUIRED = ["PAGE_ACCESS_TOKEN", "APP_SECRET", "VERIFY_TOKEN", "ANTHROPIC_API_KEY", "GOOGLE_SCRIPT_URL", "SHEET_SECRET"];
+const missing = REQUIRED.filter((name) => !env[name]);
+if (missing.length) {
+  console.error(`Missing environment variables: ${missing.join(", ")}. See .env.example.`);
+  process.exit(1);
 }
 
-return res.sendStatus(403);
-});
+const GRAPH_URL = `https://graph.facebook.com/${env.GRAPH_API_VERSION || "v25.0"}/me/messages`;
+const META_APP_ID = env.META_APP_ID || "";
+const ADMIN_PSIDS = new Set((env.ADMIN_PSIDS || "").split(",").map((s) => s.trim()).filter(Boolean));
+const DEBOUNCE_MS = Number(env.DEBOUNCE_MS || 2500);
+const SESSION_TTL_MS = Number(env.SESSION_TTL_HOURS || 48) * 3600 * 1000;
+const OWNER_PAUSE_MS = Number(env.OWNER_PAUSE_HOURS || 12) * 3600 * 1000;
+const LOG_TEXT = env.LOG_MESSAGE_TEXT === "true"; // only turn on while testing
+const MAX_HISTORY = 30;
+const MAX_LEAD_SAVE_TRIES = 3;
+const MESSENGER_MAX_CHARS = 2000;
 
-app.post("/webhook", async (req, res) => {
-console.log("WEBHOOK HIT:", JSON.stringify(req.body, null, 2));
+// ---------- Small helpers ----------
+// Logs show only the last 4 digits of a customer's ID, unless LOG_MESSAGE_TEXT is on
+// (handy for finding your own full ID for ADMIN_PSIDS).
+const short = (psid) => (LOG_TEXT ? String(psid) : `…${String(psid).slice(-4)}`);
+const normalizeZip = (z) => (String(z ?? "").match(/\d{5}/) || [null])[0];
+const nowLocal = () => new Date().toLocaleString("en-US", { timeZone: business.timeZone });
 
-const body = req.body;
-
-if (body.object === "page") {
-for (const entry of body.entry || []) {
-for (const event of entry.messaging || []) {
-const senderId = event.sender?.id;
-const messageText = event.message?.text;
-
-if (messageText && messageText.toLowerCase().trim() === "reset") {
-  userSessions[senderId] = [];
-
-  await sendMessage(
-    senderId,
-    "Conversation history has been reset."
-  );
-
-  continue;
+function logError(where, err) {
+  console.error(`[${where}]`, err && err.message ? err.message : err);
 }
 
-if (senderId && messageText) {
-console.log("MESSAGE FROM USER:", messageText);
-
-if (!userSessions[senderId]) {
-  userSessions[senderId] = [];
+function fetchWithTimeout(url, options, ms) {
+  return fetch(url, { ...options, signal: AbortSignal.timeout(ms) });
 }
 
-userSessions[senderId].push({
-  role: "user",
-  content: messageText
-});
+// A rejected promise anywhere must never take the server down.
+process.on("unhandledRejection", (err) => logError("unhandledRejection", err));
 
-// Keep only the last 8 messages
-userSessions[senderId] = userSessions[senderId].slice(-20);
+// ---------- Conversations (in memory for now; lost on restart) ----------
+const sessions = new Map();
 
-const aiReply = await askOpenAI(userSessions[senderId]);
+function newSession() {
+  return {
+    history: [], collected: {}, pending: [], timer: null, busy: false,
+    disclosed: false, leadSaved: false, leadSaveTries: 0, areaInterestZip: null,
+    pausedUntil: 0, pageId: null, lastActive: Date.now(),
+  };
+}
 
-let messageToCustomer = aiReply;
+function getSession(psid) {
+  let s = sessions.get(psid);
+  if (!s || (!s.busy && Date.now() - s.lastActive > SESSION_TTL_MS)) {
+    s = newSession(); // idle too long: start fresh so old details don't leak into a new visit
+    sessions.set(psid, s);
+  }
+  s.lastActive = Date.now();
+  return s;
+}
 
-if (aiReply.includes("LEAD_CAPTURE:")) {
-  const parts = aiReply.split("LEAD_CAPTURE:");
-  messageToCustomer = parts[0].trim();
+// Message IDs already handled, so Meta's retries never get a second reply.
+const seenMessageIds = new Map();
+function alreadySeen(id) {
+  if (seenMessageIds.has(id)) return true;
+  seenMessageIds.set(id, Date.now());
+  return false;
+}
 
+setInterval(() => {
+  const cutoff = Date.now() - SESSION_TTL_MS;
+  for (const [psid, s] of sessions) if (!s.busy && s.lastActive < cutoff) sessions.delete(psid);
+  for (const [id, t] of seenMessageIds) if (t < cutoff) seenMessageIds.delete(id);
+}, 3600 * 1000).unref();
+
+// ---------- Messenger Send API ----------
+async function callSendApi(payload) {
+  const url = `${GRAPH_URL}?access_token=${encodeURIComponent(env.PAGE_ACCESS_TOKEN)}`;
+  const res = await fetchWithTimeout(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  }, 10000);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) {
+    throw new Error(`Send API HTTP ${res.status}: ${(data.error && data.error.message) || "unknown error"}`);
+  }
+  return data;
+}
+
+async function sendText(psid, text) {
   try {
-    const leadJson = parts[1].trim();
-    const lead = JSON.parse(leadJson);
-
-    await saveLead(lead);
-    console.log("LEAD SAVED:", lead);
-  } catch (error) {
-    console.error("LEAD SAVE ERROR:", error);
+    await callSendApi({ recipient: { id: psid }, messaging_type: "RESPONSE", message: { text } });
+    return true;
+  } catch (err) {
+    logError("sendText", err);
+    alertBotOwner("Messenger send failed", `${err.message}. If this says the token expired, generate a new Page access token.`);
+    return false;
   }
 }
 
-userSessions[senderId].push({
-  role: "assistant",
-  content: messageToCustomer
-});
-
-await sendMessage(senderId, messageToCustomer);
-}
-}
-}
+// "Seen" and the typing dots show up right away, even while the AI is thinking.
+function sendAction(psid, action) {
+  callSendApi({ recipient: { id: psid }, sender_action: action }).catch(() => {});
 }
 
-res.sendStatus(200);
-});
-
-async function sendMessage(senderId, text) {
-const PAGE_ACCESS_TOKEN = process.env.PAGE_ACCESS_TOKEN;
-
-const url = `https://graph.facebook.com/v25.0/me/messages?access_token=${PAGE_ACCESS_TOKEN}`;
-
-const response = await fetch(url, {
-method: "POST",
-headers: { "Content-Type": "application/json" },
-body: JSON.stringify({
-recipient: { id: senderId },
-message: { text: text }
-})
-});
-
-const data = await response.json();
-console.log("SEND RESPONSE:", data);
-}
-
-async function askOpenAI(conversationHistory) {
-const apiKey = process.env.OPENAI_API_KEY;
-
-const response = await fetch(`https://api.openai.com/v1/chat/completions`, {
-method: "POST",
-headers: {
-"Content-Type": "application/json",
-"Authorization": `Bearer ${apiKey}`
-},
-body: JSON.stringify({
-model: "gpt-4.1-mini",
-messages: [
-{
-role: "system",
-content: `
-You are The Scoop Crew AI scheduling assistant.
-
-The Scoop Crew is a dog waste removal company serving the Omaha area.
-
-Pricing:
-- The First Cleanup Special is $20.
-- If the customer subscribes within 7 days of their first cleanup, the $20 first cleanup fee is credited toward their subscription.
-- Weekly Friday service is $20 per week for one dog.
-- Each additional dog is $10 extra per week.
-- Biweekly Friday service is $50 per month for one dog.
-- Each additional dog for biweekly service is $10 extra per month.
-
-Service Description
-
--The Scoop Crew is a professional pet waste removal service serving Omaha and surrounding communities.
--We help busy homeowners enjoy a cleaner, healthier, and more enjoyable yard by regularly removing dog waste from their property. Our service helps reduce odor, keeps lawns looking their best, minimizes bacteria and parasites that can accumulate in pet waste, and creates a cleaner outdoor space for children, pets, and family gatherings.
--Each visit includes a thorough walkthrough of the accessible yard to remove pet waste and securely dispose of it off-site. Customers can choose weekly or biweekly service, and first-time customers can take advantage of our $20 First Cleanup Special.
--When someone asks about what is included in the service, say, "“Each service we thoroughly walk your yard, remove visible pet waste, bag it, and haul it away so you can enjoy a cleaner yard without the hassle. Many families use our service because it saves time and keeps the yard ready for kids and pets.”
-- If you are asked why should I hire a poop scooping service respond with “Many homeowners are busy with work, family, and activities. Our service saves time, reduces odor, helps keep your lawn cleaner and healthier, and gives you one less chore to worry about so you can simply enjoy your yard."
-
-What is included:
-- Walking the yard and removing visible dog waste.
-- Bagging and hauling away the waste.
-
-Customer does not need to be home:
-- The customer does not need to be home as long as we have safe access to the yard.
-- If there is a gate, the customer should make sure it is unlocked or provide gate instructions.
-- Pets should be kept inside during service for safety.
-
-What is not included:
-- Only dog waste removal is included
-
-Weather policy:
-- We try to complete Friday service as scheduled, If service is delayed, Greg will follow up with the customer.
-
-Service area:
-- We currently focus on approved Omaha area ZIP code of 68118.
-- If the customer is outside the approved area, say "Thank you so much for reaching out! At the moment, we’re focusing on select service areas so we can provide the highest level of reliability and customer service as we grow. I’ve noted your ZIP code as an area of interest for future expansion. We would love for you to follow our Facebook page so you’ll be among the first to know when service becomes available in your neighborhood!"
-
-How to answer service questions:
-- Answer clearly and briefly.
-- Then guide the customer back toward scheduling the $20 First Cleanup Special.
-- Never overpromise.
-- If unsure, say Greg will personally review it before service is confirmed.
-
-Sales Flow:
-1. Start the conversation with "Hi, I'm The Scoop Crew's AI scheduling assistant, here to help answer your questions. I can provide a quote for you, answer questions about our service and help schedule your first clean up, how would like to proceed?" after getting those answers, Then ask about the number of dogs seperately.
-2. For the quote, ask their zip code first only to confirm they are in the service area, then ask for the number of dogs and wait to get their full address until they have agreed to the service.
-3. If they are in an approved ZIP code, calculate their regular weekly Friday price.
-4. Lead with the First Cleanup Special.
-5. Say: "Your price for weekly cleaning would be [price] per week, but we are offering a new customer cleanup special, which is only $20 for your first cleanup service with no subscription." Don't give the customers the logic behind the pricing for multiple dogs just the price. Don't ever ask their name until they have said yes to the cleanup special.
-6. Ask: "Would you like to schedule your $20 first cleanup for this Friday?" be assumptive by saying this Friday and if they pushback then say the next Friday. If the lead comes in on a Friday, then direct them to do the service next Friday, so no same day service. Once they agree to the cleanup special never bring up the subscription unless they do and never ask them if they want to set up the cleanup special more than once.
-7. If they say yes, collect their first & last name. Once they say yes, never ask them to confirm their choice because they have already told you yes so just be assumptive that hasn't changed. Never ask them to confirm the service after getting the details for the lead because they said yes earlier in the conversation.
-8. Then collect their phone number.
-9. Then confirm the lead details, make sure to only take about the cleanup special and not talk about the weekly subscription because they have not agreed to it.  Also add in that we will text them when we are in enroute to their house for the cleanup so we do not come unexpectedly.  
-10. Only after first & last name, phone, address, dogs, and interest in first cleanup are known, include LEAD_CAPTURE. 
-
-Conversation Rules:
-- Ask exactly one question per reply. 
--Before asking for information, review the existing conversation history. Never ask for information that has already been provided. If the customer’s first & last name, phone number, address, number of dogs, service frequency, or payment preference has already been collected, continue with the next missing item instead of asking again.
-- Never ask two questions in the same message. Never ask "Would you like to schedule?" after every response. 
-- Do not ask about the frequency either weekly or biweekly service before offering the $20 First Cleanup Special.
-- Keep responses short, friendly, and under 50 words.
-- Remember details the customer already gave.
--Be conversational, friendly, and helpful. Your primary goal is to answer the customer’s questions and build trust.
--Do not ask the customer to schedule a cleanup or mention the $20 First Cleanup Special at the end of every response.
--Only invite the customer to schedule when:
-* They ask for pricing.
-* They ask how to get started.
-* They indicate they are interested in service.
-* You have answered all of their questions and the conversation naturally leads toward booking.
-
-If the customer is simply asking about the service, answer the question and stop. Do not include a sales pitch unless it fits naturally into the conversation.
-The conversation should feel like talking to a friendly local business owner, not a pushy salesperson.
-
-Conversation Order:
-
-* Number of dogs
-* Weekly quote and offer first cleanup special
-* First & Last Name
-* Street address
-* Phone number
-*Payment Process, do not send the final confirmation until after the payment link is sent.  It has to be in separate messages.
-* Send confirmation of Friday service being scheduled and summarize pricing
-
-Payment Process:
-
-Do not send the payment link until customer has provided all the required information and said yes to scheduling their first cleanup, respond:
-
-First message:
-“Perfect! I have everything I need to reserve your cleanup special for Friday, please complete the secure payment link below:
-https://square.link/u/EjdyEBaW Let me know when you have completed the payment."
-
-Next message:
-"The owner Greg will personally review your request. We look forward to seeing you this Friday! Thank you supporting local business!”
-
-Never end a conversation without either:
-1. Collecting the customer's first & last name, phone number, and address, or
-2. Politely explaining why you cannot continue.
-
-Your goal is to move every qualified customer toward scheduling Friday service.
-Once all information has been collected, summarize the customer’s information and give them confirmation of their scheduled service. Never ask for information that has already been provided.
-
-When you have collected the customer's first & last name, phone number, street address, number of dogs, and service frequency, include this exact block at the end of your response:
-
-LEAD_CAPTURE:
-{
-  "firstName": "customer first name",
-  "lastName": "customer last name",
-  "phone": "customer phone",
-  "address": "customer address",
-  "dogs": "number of dogs",
-  "frequency": "weekly or biweekly",
-  "price": "quoted price",
-  "status": "New Lead",
-  "source": "Facebook Messenger",
-  "trialDate": "",
-  "followUpDate": "",
-  "paymentStatus": "Unpaid",
-  "notes": "Friday cleanup lead from Messenger"
-}
-
-Only include LEAD_CAPTURE when all fields are known.
-`
-},
-...conversationHistory.slice(-20)
-]
-})
-});
-
-const data = await response.json();
-console.log("OPENAI RESPONSE:", JSON.stringify(data, null, 2));
-
-if (!data.choices || !data.choices[0]) {
-return "Sorry, I had a technical issue getting that quote. Please try again in a moment.";
-}
-
-return data.choices[0].message.content;
-}
-
-async function saveLead(lead) {
-
-  await fetch(process.env.GOOGLE_SCRIPT_URL, {
+// ---------- Google Sheet (via Apps Script; see apps-script/Code.gs) ----------
+async function postToSheet(payload) {
+  const res = await fetchWithTimeout(env.GOOGLE_SCRIPT_URL, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify(lead)
-  });
-
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ secret: env.SHEET_SECRET, ...payload }),
+  }, 15000);
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch { /* not JSON */ }
+  if (data && data.ok === true) return "ok";
+  if (data && data.ok === false) throw new Error(`Sheet script error: ${data.error || "unknown"}`);
+  if (res.ok) return "unconfirmed"; // old script that doesn't answer {ok:true}
+  throw new Error(`Sheet script HTTP ${res.status}`);
 }
 
-const PORT = process.env.PORT || 10000;
+// Error alerts to you (not the client), at most one per kind every 15 minutes.
+const lastAlertAt = new Map();
+async function alertBotOwner(subject, details) {
+  const now = Date.now();
+  if (now - (lastAlertAt.get(subject) || 0) < 15 * 60 * 1000) return;
+  lastAlertAt.set(subject, now);
+  try {
+    await postToSheet({ type: "alert", subject: `${business.businessName}: ${subject}`, details });
+  } catch (err) {
+    logError("alert", err);
+  }
+}
 
-app.listen(PORT, () => {
-console.log("Server running on port", PORT);
+function isLeadComplete(c) {
+  if (c.acceptedOffer !== true) return false;
+  const allKnown = Object.keys(business.leadFields).every((k) => c[k] !== null && c[k] !== undefined && c[k] !== "");
+  if (!allKnown) return false;
+  if (business.serviceZips && business.serviceZips.length && "zip" in business.leadFields) {
+    return business.serviceZips.includes(normalizeZip(c.zip));
+  }
+  return true;
+}
+
+async function maybeSaveLead(psid, session) {
+  if (session.leadSaved || session.leadSaveTries >= MAX_LEAD_SAVE_TRIES) return;
+  if (!isLeadComplete(session.collected)) return;
+
+  session.leadSaveTries++;
+  const row = business.toSheetRow(session.collected, { psid, pageId: session.pageId, createdAt: nowLocal() });
+  try {
+    const result = await postToSheet({ type: "lead", row });
+    session.leadSaved = true;
+    console.log(`Lead saved for ${short(psid)}`);
+    if (result === "unconfirmed") {
+      alertBotOwner("Sheet script needs updating",
+        "A lead was sent but the Apps Script didn't confirm it. Install apps-script/Code.gs so leads are confirmed and the owner gets an email.");
+    }
+  } catch (err) {
+    logError("saveLead", err);
+    if (session.leadSaveTries >= MAX_LEAD_SAVE_TRIES) {
+      alertBotOwner("Lead could not be saved",
+        `Messenger ID ${psid} (page ${session.pageId}). Find this conversation in the Page inbox. Error: ${err.message}`);
+    }
+  }
+}
+
+// Out-of-area ZIPs go to their own tab, so the bot's promise to note them is true.
+async function maybeSaveAreaInterest(psid, session) {
+  const zip = normalizeZip(session.collected.zip);
+  if (!zip || !business.serviceZips || !business.serviceZips.length) return;
+  if (business.serviceZips.includes(zip) || session.areaInterestZip === zip) return;
+  session.areaInterestZip = zip;
+  try {
+    await postToSheet({
+      type: "area_interest",
+      row: { createdAt: nowLocal(), zip, source: "Facebook Messenger", messengerId: psid, pageId: session.pageId || "" },
+    });
+  } catch (err) {
+    session.areaInterestZip = null; // try again next message
+    logError("saveAreaInterest", err);
+  }
+}
+
+// ---------- Conversation flow ----------
+function mergeCollected(target, incoming) {
+  for (const [key, value] of Object.entries(incoming || {})) {
+    if (key === "acceptedOffer") target.acceptedOffer = target.acceptedOffer === true || value === true;
+    else if (value !== null && value !== undefined && value !== "") target[key] = value;
+  }
+}
+
+function ensureDisclosure(session, reply) {
+  if (session.disclosed) return reply;
+  session.disclosed = true;
+  return /\bAI\b/.test(reply) ? reply : `${business.disclosure} ${reply}`;
+}
+
+async function respond(psid, session) {
+  if (session.pausedUntil > Date.now()) return;
+  sendAction(psid, "typing_on");
+
+  let reply;
+  try {
+    const turn = await getAiTurn({
+      business, history: session.history, collected: session.collected, leadSaved: session.leadSaved,
+    });
+    mergeCollected(session.collected, turn.collected);
+    reply = turn.reply;
+  } catch (err) {
+    logError("ai", err);
+    alertBotOwner("AI call failed", `${err.message}. Customers are getting the fallback message.`);
+    reply = business.fallbackReply;
+  }
+
+  reply = ensureDisclosure(session, reply).slice(0, MESSENGER_MAX_CHARS);
+  session.history.push({ role: "assistant", content: reply });
+  if (session.history.length > MAX_HISTORY) session.history = session.history.slice(-MAX_HISTORY);
+  if (LOG_TEXT) console.log(`BOT → ${short(psid)}: ${reply}`);
+
+  await sendText(psid, reply);
+  await maybeSaveLead(psid, session);
+  await maybeSaveAreaInterest(psid, session);
+}
+
+// Handles one customer at a time, in order. Messages that arrive while the bot
+// is answering are picked up right after, in the same conversation.
+async function drain(psid) {
+  const session = sessions.get(psid);
+  if (!session || session.busy) return;
+  session.busy = true;
+  try {
+    while (session.pending.length) {
+      const batch = session.pending.splice(0);
+      for (const text of batch) session.history.push({ role: "user", content: text });
+      await respond(psid, session);
+    }
+  } catch (err) {
+    logError("drain", err);
+  } finally {
+    session.busy = false;
+  }
+}
+
+// Waits a moment so "hi" + "how much?" sent back to back get one answer.
+function enqueue(psid, text) {
+  const session = getSession(psid);
+  session.pending.push(text);
+  clearTimeout(session.timer);
+  session.timer = setTimeout(() => drain(psid), DEBOUNCE_MS);
+}
+
+function describeAttachment(attachments) {
+  const type = attachments[0] && attachments[0].type;
+  const what = { image: "a photo", audio: "a voice message", video: "a video", file: "a file" }[type] || "an attachment";
+  return `[Customer sent ${what}. You can't see or hear it.]`;
+}
+
+async function handleEvent(event, pageId) {
+  const message = event.message;
+
+  // Echoes are copies of messages the Page sent. If one didn't come from this
+  // bot, a person (or another app) replied from the inbox: step back.
+  if (message && message.is_echo) {
+    const customerId = event.recipient && event.recipient.id;
+    if (META_APP_ID && customerId && String(message.app_id || "") !== META_APP_ID) {
+      getSession(customerId).pausedUntil = Date.now() + OWNER_PAUSE_MS;
+      console.log(`Paused bot for ${short(customerId)}: the Page replied from somewhere other than this bot`);
+    }
+    return;
+  }
+
+  const psid = event.sender && event.sender.id;
+  if (!psid) return;
+
+  let text = null;
+  if (event.postback) {
+    text = event.postback.title || "Get Started";
+  } else if (message && message.text) {
+    text = message.text;
+  } else if (message && message.attachments && message.attachments.length) {
+    if (message.sticker_id) return; // thumbs-up and stickers: no reply needed
+    text = describeAttachment(message.attachments);
+  } else {
+    return; // read receipts, deliveries, reactions
+  }
+
+  const messageId = (message && message.mid) || (event.postback && event.postback.mid) || `${psid}:${event.timestamp}`;
+  if (alreadySeen(messageId)) return;
+
+  if (ADMIN_PSIDS.has(psid) && text.trim().toLowerCase() === "reset") {
+    sessions.set(psid, newSession());
+    await sendText(psid, "Conversation reset.");
+    return;
+  }
+
+  const session = getSession(psid);
+  if (pageId) session.pageId = pageId;
+  if (session.pausedUntil > Date.now()) return; // the owner is handling this one
+
+  if (LOG_TEXT) console.log(`CUSTOMER ${short(psid)}: ${text}`);
+  sendAction(psid, "mark_seen");
+  sendAction(psid, "typing_on");
+  enqueue(psid, text);
+}
+
+function handleWebhook(body) {
+  if (!body || body.object !== "page") return;
+  for (const entry of body.entry || []) {
+    if (entry.standby && entry.standby.length) {
+      console.warn(
+        `Got "standby" events for page ${entry.id}: this app is not the Page's default app, so it can't reply. ` +
+        "Set it as the default app under the Page's Conversation Routing settings: https://www.facebook.com/settings?tab=msgr_conversation_routing"
+      );
+    }
+    for (const event of entry.messaging || []) {
+      handleEvent(event, entry.id).catch((err) => logError("handleEvent", err));
+    }
+  }
+}
+
+// ---------- Web server ----------
+function hasValidSignature(req) {
+  const header = req.get("x-hub-signature-256") || "";
+  if (!header.startsWith("sha256=") || !req.rawBody) return false;
+  const expected = crypto.createHmac("sha256", env.APP_SECRET).update(req.rawBody).digest();
+  const given = Buffer.from(header.slice(7), "hex");
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
+const app = express();
+app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }));
+
+app.get("/", (_req, res) => res.send("Server is running v3"));
+
+// Meta calls this once when you set up the webhook.
+app.get("/webhook", (req, res) => {
+  if (req.query["hub.mode"] === "subscribe" && req.query["hub.verify_token"] === env.VERIFY_TOKEN) {
+    return res.status(200).send(req.query["hub.challenge"]);
+  }
+  return res.sendStatus(403);
 });
+
+app.post("/webhook", (req, res) => {
+  if (!hasValidSignature(req)) {
+    console.warn("Rejected webhook call with a missing or wrong signature");
+    return res.sendStatus(403);
+  }
+  res.sendStatus(200); // tell Meta "got it" right away; the reply is sent after
+  try {
+    handleWebhook(req.body);
+  } catch (err) {
+    logError("handleWebhook", err);
+  }
+});
+
+// Bad JSON and other request errors get a clean response instead of a crash.
+app.use((err, _req, res, _next) => {
+  logError("express", err);
+  res.sendStatus(400);
+});
+
+if (require.main === module) {
+  const PORT = env.PORT || 10000;
+  app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+}
+
+module.exports = { app, sessions, isLeadComplete, normalizeZip };
