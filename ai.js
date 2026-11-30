@@ -21,15 +21,15 @@ function localDate(timeZone, now = new Date()) {
   }).formatToParts(now)) parts[p.type] = p.value;
 
   const noonUtc = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day), 12);
-  const label = (ms) => new Date(ms).toLocaleDateString("en-US", {
-    timeZone: "UTC", weekday: "long", month: "long", day: "numeric", year: "numeric",
+  const label = (ms, withYear) => new Date(ms).toLocaleDateString("en-US", {
+    timeZone: "UTC", weekday: "long", month: "long", day: "numeric", ...(withYear ? { year: "numeric" } : {}),
   });
 
   return {
     weekday: new Date(noonUtc).getUTCDay(), // 0 = Sunday ... 5 = Friday
-    label: label(noonUtc),
+    label: label(noonUtc, true), // "Monday, November 30, 2026"
     time: new Intl.DateTimeFormat("en-US", { timeZone, hour: "numeric", minute: "2-digit" }).format(now),
-    addDays: (n) => label(noonUtc + n * 86400000),
+    addDays: (n) => label(noonUtc + n * 86400000, false), // "Friday, December 4"
   };
 }
 
@@ -54,17 +54,22 @@ function buildSchema(business) {
     type: "boolean",
     description: `True once the customer has clearly said yes to the ${business.offerName}`,
   };
-  fields.askedToBook = {
-    type: "boolean",
-    description: "True once any of your replies has asked the customer to schedule or book",
-  };
 
   return {
     type: "object",
     additionalProperties: false,
-    required: ["reply", "buttons", "collected"],
+    required: ["reply", "buttons", "asksToBook", "customerWantsToBook", "collected"],
     properties: {
       reply: { type: "string", description: "Next message to the customer, plain text" },
+      asksToBook: {
+        type: "boolean",
+        description: "True if THIS reply offers or asks the customer to schedule or book",
+      },
+      customerWantsToBook: {
+        type: "boolean",
+        description:
+          "True if the customer's latest message says they want to book: yes, asks to schedule or how to get started, asks what days are available, or taps Schedule appointment",
+      },
       buttons: {
         type: "string",
         enum: buttonSetNames(business),
@@ -92,7 +97,7 @@ function describeKnown(business, collected) {
 
 // Two parts: the part that never changes for a business (cached by Claude, so
 // replies are faster and cheaper), and the part that changes every message.
-function buildSystemParts(business, { collected = {}, leadSaved = false, now = new Date() } = {}) {
+function buildSystemParts(business, { collected = {}, leadSaved = false, now = new Date(), extraNote = "" } = {}) {
   const owner = business.ownerName;
   const fixed = `${business.salesScript}
 
@@ -102,12 +107,12 @@ ALWAYS
 - Only use the prices, policies and details above. Never offer discounts, change prices, or promise anything that isn't listed. If unsure, say ${owner} will follow up.
 - Don't tell the customer an appointment is confirmed or guaranteed. ${owner} confirms every appointment.
 - Stay on topic. Politely decline anything unrelated to ${business.businessName}.
-- Ask the customer to book at most once. If WHAT YOU KNOW says you've already asked and they haven't said yes, don't ask again unless they bring up scheduling, ask how to get started, or say they're interested.
+- Offer to book at most once. If WHAT YOU KNOW says you've already asked, don't offer or ask again unless the customer's latest message says they want to book.
 - A message like "[Customer sent a photo...]" means they sent something you can't see or hear. Thank them and ask them to type what they need.
 - Plain text only: no markdown, no bullet symbols.
 
 OUTPUT
-Respond with JSON only. "reply" is your next message to the customer. "collected" repeats every detail the customer has given in this conversation, with null for anything not given yet.
+Respond with JSON only. "reply" is your next message to the customer. "asksToBook": does this reply offer or ask to schedule? "customerWantsToBook": does the customer's latest message say they want to book? "collected" repeats every detail the customer has given in this conversation, with null for anything not given yet.
 ${describeButtons(business)}`;
 
   const today = localDate(business.timeZone, now);
@@ -117,7 +122,7 @@ ${business.dateNotes ? business.dateNotes(today) : ""}
 
 WHAT YOU KNOW SO FAR
 ${describeKnown(business, collected)}
-${leadSaved ? `The customer's request has already been sent to ${owner}. Don't collect their details again; just help with any other questions.` : ""}`;
+${leadSaved ? `The customer's request has already been sent to ${owner}. Don't collect their details again; just help with any other questions.` : ""}${extraNote ? `\n\nIMPORTANT\n${extraNote}` : ""}`;
 
   return [fixed, changing];
 }
@@ -166,9 +171,9 @@ async function callClaude(body) {
   throw lastError;
 }
 
-// Returns { reply, buttons, collected }. Throws if Claude fails; the caller sends a fallback.
-async function getAiTurn({ business, history, collected, leadSaved, now }) {
-  const [fixed, changing] = buildSystemParts(business, { collected, leadSaved, now });
+// Returns { reply, buttons, asksToBook, customerWantsToBook, collected }. Throws if Claude fails; the caller sends a fallback.
+async function getAiTurn({ business, history, collected, leadSaved, now, extraNote }) {
+  const [fixed, changing] = buildSystemParts(business, { collected, leadSaved, now, extraNote });
   const body = {
     model: MODEL,
     max_tokens: 2000, // includes any thinking, so leave room
@@ -192,7 +197,13 @@ async function getAiTurn({ business, history, collected, leadSaved, now }) {
   const reply = typeof parsed.reply === "string" ? parsed.reply.trim() : "";
   if (!reply) throw new Error("Claude reply was empty");
   const buttons = buttonSetNames(business).includes(parsed.buttons) ? parsed.buttons : "none";
-  return { reply, buttons, collected: parsed.collected || {} };
+  return {
+    reply,
+    buttons,
+    asksToBook: parsed.asksToBook === true,
+    customerWantsToBook: parsed.customerWantsToBook === true,
+    collected: parsed.collected || {},
+  };
 }
 
 module.exports = { getAiTurn, buildSystemPrompt, buildSystemParts, buildSchema, localDate, toClaudeMessages, MODEL };
