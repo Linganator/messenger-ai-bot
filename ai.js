@@ -33,6 +33,16 @@ function localDate(timeZone, now = new Date()) {
   };
 }
 
+// Names of the button sets in business.js, plus "none".
+const buttonSetNames = (business) => ["none", ...Object.keys(business.quickReplies || {})];
+
+function describeButtons(business) {
+  const sets = Object.entries(business.quickReplies || {});
+  if (!sets.length) return 'Always set "buttons" to "none".';
+  const lines = sets.map(([name, titles]) => `- "${name}": ${titles.join(" | ")}`);
+  return `"buttons" adds tappable buttons under your reply. Use a set only where the sales flow says to; otherwise "none". Don't type the button labels as a list in your reply. Sets:\n${lines.join("\n")}`;
+}
+
 // JSON schema Claude must follow (structured outputs). Every field is required;
 // fields not known yet come back as null.
 function buildSchema(business) {
@@ -44,13 +54,22 @@ function buildSchema(business) {
     type: "boolean",
     description: `True once the customer has clearly said yes to the ${business.offerName}`,
   };
+  fields.askedToBook = {
+    type: "boolean",
+    description: "True once any of your replies has asked the customer to schedule or book",
+  };
 
   return {
     type: "object",
     additionalProperties: false,
-    required: ["reply", "collected"],
+    required: ["reply", "buttons", "collected"],
     properties: {
       reply: { type: "string", description: "Next message to the customer, plain text" },
+      buttons: {
+        type: "string",
+        enum: buttonSetNames(business),
+        description: 'Tappable buttons to show under this reply, or "none"',
+      },
       collected: {
         type: "object",
         additionalProperties: false,
@@ -67,6 +86,7 @@ function describeKnown(business, collected) {
     return `- ${f.label}: ${v === null || v === undefined || v === "" ? "not given yet" : v}`;
   });
   lines.push(`- Said yes to the ${business.offerName}: ${collected.acceptedOffer ? "yes" : "no"}`);
+  lines.push(`- You've already asked them to book: ${collected.askedToBook ? "yes" : "no"}`);
   return lines.join("\n");
 }
 
@@ -82,11 +102,13 @@ ALWAYS
 - Only use the prices, policies and details above. Never offer discounts, change prices, or promise anything that isn't listed. If unsure, say ${owner} will follow up.
 - Don't tell the customer an appointment is confirmed or guaranteed. ${owner} confirms every appointment.
 - Stay on topic. Politely decline anything unrelated to ${business.businessName}.
+- Ask the customer to book at most once. If WHAT YOU KNOW says you've already asked and they haven't said yes, don't ask again unless they bring up scheduling, ask how to get started, or say they're interested.
 - A message like "[Customer sent a photo...]" means they sent something you can't see or hear. Thank them and ask them to type what they need.
 - Plain text only: no markdown, no bullet symbols.
 
 OUTPUT
-Respond with JSON only. "reply" is your next message to the customer. "collected" repeats every detail the customer has given in this conversation, with null for anything not given yet.`;
+Respond with JSON only. "reply" is your next message to the customer. "collected" repeats every detail the customer has given in this conversation, with null for anything not given yet.
+${describeButtons(business)}`;
 
   const today = localDate(business.timeZone, now);
   const changing = `TODAY
@@ -144,7 +166,7 @@ async function callClaude(body) {
   throw lastError;
 }
 
-// Returns { reply, collected }. Throws if Claude fails; the caller sends a fallback.
+// Returns { reply, buttons, collected }. Throws if Claude fails; the caller sends a fallback.
 async function getAiTurn({ business, history, collected, leadSaved, now }) {
   const [fixed, changing] = buildSystemParts(business, { collected, leadSaved, now });
   const body = {
@@ -169,7 +191,8 @@ async function getAiTurn({ business, history, collected, leadSaved, now }) {
   const parsed = JSON.parse(textBlock.text);
   const reply = typeof parsed.reply === "string" ? parsed.reply.trim() : "";
   if (!reply) throw new Error("Claude reply was empty");
-  return { reply, collected: parsed.collected || {} };
+  const buttons = buttonSetNames(business).includes(parsed.buttons) ? parsed.buttons : "none";
+  return { reply, buttons, collected: parsed.collected || {} };
 }
 
 module.exports = { getAiTurn, buildSystemPrompt, buildSystemParts, buildSchema, localDate, toClaudeMessages, MODEL };

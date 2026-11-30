@@ -96,9 +96,21 @@ async function callSendApi(payload) {
   return data;
 }
 
-async function sendText(psid, text) {
+// Messenger quick replies: up to 13 buttons, 20 characters per title.
+function toQuickReplies(titles) {
+  return (titles || []).slice(0, 13).map((title) => ({
+    content_type: "text",
+    title: String(title).slice(0, 20),
+    payload: `QR_${String(title).toUpperCase().replace(/[^A-Z0-9]+/g, "_")}`,
+  }));
+}
+
+async function sendText(psid, text, buttonTitles) {
+  const message = { text };
+  const quickReplies = toQuickReplies(buttonTitles);
+  if (quickReplies.length) message.quick_replies = quickReplies;
   try {
-    await callSendApi({ recipient: { id: psid }, messaging_type: "RESPONSE", message: { text } });
+    await callSendApi({ recipient: { id: psid }, messaging_type: "RESPONSE", message });
     return true;
   } catch (err) {
     logError("sendText", err);
@@ -192,9 +204,12 @@ async function maybeSaveAreaInterest(psid, session) {
 }
 
 // ---------- Conversation flow ----------
+// Once true, these stay true for the conversation even if the AI later says false.
+const STICKY_FLAGS = new Set(["acceptedOffer", "askedToBook"]);
+
 function mergeCollected(target, incoming) {
   for (const [key, value] of Object.entries(incoming || {})) {
-    if (key === "acceptedOffer") target.acceptedOffer = target.acceptedOffer === true || value === true;
+    if (STICKY_FLAGS.has(key)) target[key] = target[key] === true || value === true;
     else if (value !== null && value !== undefined && value !== "") target[key] = value;
   }
 }
@@ -210,12 +225,14 @@ async function respond(psid, session) {
   sendAction(psid, "typing_on");
 
   let reply;
+  let buttons = "none";
   try {
     const turn = await getAiTurn({
       business, history: session.history, collected: session.collected, leadSaved: session.leadSaved,
     });
     mergeCollected(session.collected, turn.collected);
     reply = turn.reply;
+    buttons = turn.buttons;
   } catch (err) {
     logError("ai", err);
     alertBotOwner("AI call failed", `${err.message}. Customers are getting the fallback message.`);
@@ -227,7 +244,7 @@ async function respond(psid, session) {
   if (session.history.length > MAX_HISTORY) session.history = session.history.slice(-MAX_HISTORY);
   if (LOG_TEXT) console.log(`BOT → ${short(psid)}: ${reply}`);
 
-  await sendText(psid, reply);
+  await sendText(psid, reply, business.quickReplies && business.quickReplies[buttons]);
   await maybeSaveLead(psid, session);
   await maybeSaveAreaInterest(psid, session);
 }
