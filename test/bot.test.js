@@ -26,13 +26,13 @@ let sheetHandler;
 const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json" } });
 
-const EMPTY = { zip: null, dogs: null, preferredDay: null, firstName: null, lastName: null, streetAddress: null, phone: null, acceptedOffer: false };
-const aiSays = (reply, collected = {}) =>
+const EMPTY = { zip: null, dogs: null, preferredDay: null, firstName: null, lastName: null, streetAddress: null, phone: null, acceptedOffer: false, askedToBook: false };
+const aiSays = (reply, collected = {}, buttons = "none") =>
   json({
     type: "message", role: "assistant", stop_reason: "end_turn",
     content: [
       { type: "thinking", thinking: "", signature: "x" }, // Haiku 5.5 may think first
-      { type: "text", text: JSON.stringify({ reply, collected: { ...EMPTY, ...collected } }) },
+      { type: "text", text: JSON.stringify({ reply, buttons, collected: { ...EMPTY, ...collected } }) },
     ],
   });
 const systemText = (body) => body.system.map((b) => b.text).join("\n\n");
@@ -78,6 +78,7 @@ async function waitFor(check, ms = 3000) {
 }
 let midCounter = 0;
 const newMid = () => `mid.${++midCounter}`;
+const messagesSentTo = (psid) => calls.send.filter((b) => b.message && b.recipient.id === psid).map((b) => b.message);
 const textsSentTo = (psid) => calls.send.filter((b) => b.message && b.recipient.id === psid).map((b) => b.message.text);
 
 function messageEvent(psid, message) {
@@ -407,4 +408,67 @@ test("Thursday 11:30pm in Omaha (already Friday in UTC) still counts as Thursday
   const today = localDate("America/Chicago", new Date("2026-12-04T05:30:00Z"));
   assert.equal(today.weekday, 4);
   assert.match(business.dateNotes(today), /Next available Friday: Friday, December 4, 2026/);
+});
+
+// ---------- Buttons and asking once ----------
+test("the menu reply comes with three tappable buttons", async () => {
+  aiHandler = async () => aiSays("Hi, I'm The Scoop Crew's AI scheduling assistant. How would you like to proceed?", {}, "menu");
+  await say("U-MENU", "hi");
+  await waitFor(() => messagesSentTo("U-MENU").length === 1);
+  const qr = messagesSentTo("U-MENU")[0].quick_replies;
+  assert.deepEqual(qr.map((q) => q.title), ["Get a quote", "Learn about services", "Schedule appointment"]);
+  for (const q of qr) {
+    assert.equal(q.content_type, "text");
+    assert.ok(q.title.length <= 20, `${q.title} is over 20 characters`);
+    assert.match(q.payload, /^QR_[A-Z0-9_]+$/);
+  }
+});
+
+test("replies without buttons don't send any", async () => {
+  await say("U-NOBTN", "hi");
+  await waitFor(() => messagesSentTo("U-NOBTN").length === 1);
+  assert.equal(messagesSentTo("U-NOBTN")[0].quick_replies, undefined);
+});
+
+test("tapping a button reaches the AI as that text", async () => {
+  await post(messageEvent("U-TAP", { mid: newMid(), text: "Get a quote", quick_reply: { payload: "QR_GET_A_QUOTE" } }));
+  await waitFor(() => calls.ai.length === 1);
+  assert.deepEqual(calls.ai[0].messages, [{ role: "user", content: "Get a quote" }]);
+});
+
+test("every button title in business.js fits Messenger's 20-character limit", () => {
+  for (const [set, titles] of Object.entries(business.quickReplies)) {
+    assert.ok(titles.length <= 13, `${set} has more than 13 buttons`);
+    for (const t of titles) assert.ok(t.length <= 20, `"${t}" is ${t.length} characters`);
+  }
+});
+
+test("once the bot has asked to book, it remembers that for the rest of the conversation", async () => {
+  aiHandler = async () => aiSays("Would you like to schedule your $20 first cleanup for this Friday?", { zip: "68118", dogs: 2, askedToBook: true });
+  await say("U-ASKONCE", "2 dogs");
+  await waitFor(() => calls.ai.length === 1);
+  aiHandler = async () => aiSays("Yes, we bag it and haul it away.", { askedToBook: false }); // model forgets
+  await say("U-ASKONCE", "do you haul it away?");
+  await waitFor(() => calls.ai.length === 2);
+  aiHandler = async () => aiSays("Happy to help.");
+  await say("U-ASKONCE", "cool");
+  await waitFor(() => calls.ai.length === 3);
+  assert.match(systemText(calls.ai[1]), /already asked them to book: yes/);
+  assert.match(systemText(calls.ai[2]), /already asked them to book: yes/);
+});
+
+test("the prompt no longer forces a question in every reply", () => {
+  const { buildSystemPrompt } = require("../ai.js");
+  const prompt = buildSystemPrompt(business);
+  assert.doesNotMatch(prompt, /exactly one question/i);
+  assert.match(prompt, /at most one question/i);
+  assert.match(prompt, /Ask the customer to book at most once/);
+  assert.match(prompt, /"menu": Get a quote \| Learn about services \| Schedule appointment/);
+});
+
+test("schema offers only real button sets", () => {
+  const s = buildSchema(business);
+  assert.deepEqual(s.properties.buttons.enum, ["none", "menu"]);
+  assert.ok(s.required.includes("buttons"));
+  assert.ok(s.properties.collected.required.includes("askedToBook"));
 });
