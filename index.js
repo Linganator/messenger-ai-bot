@@ -204,6 +204,10 @@ async function maybeSaveAreaInterest(psid, session) {
 }
 
 // ---------- Conversation flow ----------
+const REPEAT_OFFER_NOTE =
+  "Your draft reply offered to schedule again, but you already offered and the customer hasn't said they want to book. " +
+  "Rewrite it: answer their latest message and stop. No offer, special or scheduling question. Set asksToBook to false.";
+
 // Once true, these stay true for the conversation even if the AI later says false.
 const STICKY_FLAGS = new Set(["acceptedOffer", "askedToBook"]);
 
@@ -227,10 +231,18 @@ async function respond(psid, session) {
   let reply;
   let buttons = "none";
   try {
-    const turn = await getAiTurn({
-      business, history: session.history, collected: session.collected, leadSaved: session.leadSaved,
-    });
+    const args = { business, history: session.history, collected: session.collected, leadSaved: session.leadSaved };
+    let turn = await getAiTurn(args);
+
+    // Rule: offer to book once. A second offer goes out only if the customer
+    // said they want to book; otherwise the AI rewrites the reply first.
+    if (session.collected.askedToBook && turn.asksToBook && !turn.customerWantsToBook) {
+      console.log(`Rewrote a repeat booking offer for ${short(psid)}`);
+      turn = await getAiTurn({ ...args, extraNote: REPEAT_OFFER_NOTE });
+    }
+
     mergeCollected(session.collected, turn.collected);
+    if (turn.asksToBook) session.collected.askedToBook = true;
     reply = turn.reply;
     buttons = turn.buttons;
   } catch (err) {

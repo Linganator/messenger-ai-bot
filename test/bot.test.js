@@ -26,13 +26,13 @@ let sheetHandler;
 const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json" } });
 
-const EMPTY = { zip: null, dogs: null, preferredDay: null, firstName: null, lastName: null, streetAddress: null, phone: null, acceptedOffer: false, askedToBook: false };
-const aiSays = (reply, collected = {}, buttons = "none") =>
+const EMPTY = { zip: null, dogs: null, preferredDay: null, firstName: null, lastName: null, streetAddress: null, phone: null, acceptedOffer: false };
+const aiSays = (reply, collected = {}, buttons = "none", flags = {}) =>
   json({
     type: "message", role: "assistant", stop_reason: "end_turn",
     content: [
       { type: "thinking", thinking: "", signature: "x" }, // Haiku 5.5 may think first
-      { type: "text", text: JSON.stringify({ reply, buttons, collected: { ...EMPTY, ...collected } }) },
+      { type: "text", text: JSON.stringify({ reply, buttons, asksToBook: false, customerWantsToBook: false, ...flags, collected: { ...EMPTY, ...collected } }) },
     ],
   });
 const systemText = (body) => body.system.map((b) => b.text).join("\n\n");
@@ -399,15 +399,15 @@ test("Claude overloaded (529) is retried once", async () => {
 const notesFor = (iso) => business.dateNotes(localDate("America/Chicago", new Date(iso)));
 
 test("Sunday: next Friday is this week's", () => {
-  assert.match(notesFor("2026-11-29T17:48:00Z"), /Next available Friday: Friday, December 4, 2026/);
+  assert.match(notesFor("2026-11-29T17:48:00Z"), /Next available Friday: Friday, December 4\./);
 });
 test("Friday: no same-day, so next Friday", () => {
-  assert.match(notesFor("2026-12-04T16:00:00Z"), /Next available Friday: Friday, December 11, 2026/);
+  assert.match(notesFor("2026-12-04T16:00:00Z"), /Next available Friday: Friday, December 11\./);
 });
 test("Thursday 11:30pm in Omaha (already Friday in UTC) still counts as Thursday", () => {
   const today = localDate("America/Chicago", new Date("2026-12-04T05:30:00Z"));
   assert.equal(today.weekday, 4);
-  assert.match(business.dateNotes(today), /Next available Friday: Friday, December 4, 2026/);
+  assert.match(business.dateNotes(today), /Next available Friday: Friday, December 4\./);
 });
 
 // ---------- Buttons and asking once ----------
@@ -443,26 +443,12 @@ test("every button title in business.js fits Messenger's 20-character limit", ()
   }
 });
 
-test("once the bot has asked to book, it remembers that for the rest of the conversation", async () => {
-  aiHandler = async () => aiSays("Would you like to schedule your $20 first cleanup for this Friday?", { zip: "68118", dogs: 2, askedToBook: true });
-  await say("U-ASKONCE", "2 dogs");
-  await waitFor(() => calls.ai.length === 1);
-  aiHandler = async () => aiSays("Yes, we bag it and haul it away.", { askedToBook: false }); // model forgets
-  await say("U-ASKONCE", "do you haul it away?");
-  await waitFor(() => calls.ai.length === 2);
-  aiHandler = async () => aiSays("Happy to help.");
-  await say("U-ASKONCE", "cool");
-  await waitFor(() => calls.ai.length === 3);
-  assert.match(systemText(calls.ai[1]), /already asked them to book: yes/);
-  assert.match(systemText(calls.ai[2]), /already asked them to book: yes/);
-});
-
 test("the prompt no longer forces a question in every reply", () => {
   const { buildSystemPrompt } = require("../ai.js");
   const prompt = buildSystemPrompt(business);
   assert.doesNotMatch(prompt, /exactly one question/i);
   assert.match(prompt, /at most one question/i);
-  assert.match(prompt, /Ask the customer to book at most once/);
+  assert.match(prompt, /Offer to book at most once/);
   assert.match(prompt, /"menu": Get a quote \| Learn about services \| Schedule appointment/);
 });
 
@@ -470,5 +456,55 @@ test("schema offers only real button sets", () => {
   const s = buildSchema(business);
   assert.deepEqual(s.properties.buttons.enum, ["none", "menu"]);
   assert.ok(s.required.includes("buttons"));
-  assert.ok(s.properties.collected.required.includes("askedToBook"));
+  assert.ok(s.required.includes("asksToBook") && s.required.includes("customerWantsToBook"));
+  assert.equal(s.properties.collected.properties.askedToBook, undefined); // the code tracks this now
+});
+
+// ---------- Offer to book once (Greg's 2026-11-30 test conversation) ----------
+const QUOTE = "Your price for weekly cleaning would be $20 per week, but we're offering a new customer cleanup special, which is only $20 for your first cleanup with no subscription. Would you like to schedule your $20 first cleanup for Friday, December 4?";
+
+test("replay: after the quote, a question about rain gets an answer with no second offer", async () => {
+  aiHandler = async () => aiSays(QUOTE, { zip: "68118", dogs: 1 }, "none", { asksToBook: true });
+  await say("U-RAIN", "68118, 1 dog");
+  await waitFor(() => textsSentTo("U-RAIN").length === 1);
+
+  // The model tries to re-offer, like it did in the real test; the rewrite drops it
+  const draft = "We try to complete Friday service as scheduled. Would you still like to go ahead with your first cleanup on Friday, December 4?";
+  const fixed = "Good question! We try to complete Friday service as scheduled, even with weather. If service is delayed, Greg will follow up with you personally.";
+  aiHandler = async (body) =>
+    systemText(body).includes("Your draft reply offered to schedule again")
+      ? aiSays(fixed, { zip: "68118", dogs: 1 })
+      : aiSays(draft, { zip: "68118", dogs: 1 }, "none", { asksToBook: true });
+  await say("U-RAIN", "What if it rains?");
+  await waitFor(() => textsSentTo("U-RAIN").length === 2);
+  assert.equal(textsSentTo("U-RAIN")[1], fixed);
+  assert.equal(calls.ai.length, 3); // quote, draft, rewrite
+  assert.match(systemText(calls.ai[1]), /already asked them to book: yes/);
+});
+
+test("the offer is allowed again when the customer says they want to book", async () => {
+  aiHandler = async () => aiSays(QUOTE, { zip: "68118", dogs: 1 }, "none", { asksToBook: true });
+  await say("U-WANTS", "68118, 1 dog");
+  await waitFor(() => textsSentTo("U-WANTS").length === 1);
+  aiHandler = async () => aiSays("Great! Would Friday, December 4 work for your first cleanup?", {}, "none", { asksToBook: true, customerWantsToBook: true });
+  await say("U-WANTS", "ok how do I get started?");
+  await waitFor(() => textsSentTo("U-WANTS").length === 2);
+  assert.equal(calls.ai.length, 2); // no rewrite
+  assert.match(textsSentTo("U-WANTS")[1], /December 4/);
+});
+
+test("the first offer (with the quote) is never blocked", async () => {
+  aiHandler = async () => aiSays(QUOTE, { zip: "68118", dogs: 1 }, "none", { asksToBook: true });
+  await say("U-FIRST", "68118, 1 dog");
+  await waitFor(() => textsSentTo("U-FIRST").length === 1);
+  assert.equal(calls.ai.length, 1);
+  assert.equal(textsSentTo("U-FIRST")[0].endsWith("Friday, December 4?"), true);
+});
+
+test("dates read 'Friday, December 4', so the reply can't say 'Friday, Friday'", () => {
+  const { buildSystemPrompt } = require("../ai.js");
+  const prompt = buildSystemPrompt(business, { now: new Date("2026-11-30T19:00:00Z") });
+  assert.match(prompt, /Next available Friday: Friday, December 4\. The Friday after that: Friday, December 11\./);
+  assert.doesNotMatch(prompt, /this Friday, \[date\]/);
+  assert.match(prompt, /for Friday, December 4\?/);
 });
